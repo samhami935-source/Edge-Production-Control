@@ -2832,7 +2832,7 @@ async function loadAllData(source) {
   const _opt = source ? { source } : undefined;
   const loadMsg = document.getElementById('loading-msg');
   if (loadMsg && !source) loadMsg.textContent = 'Loading data…';
-  const [jobsSnap, payrollSnap, woSnap, lcDoc, empDoc, paysheetsSnap, psFoldersSnap, psFolderReqSnap, coSnap, corbSnap, contractsSnap, cwSnap, coMatSnap] = await Promise.all([
+  const [jobsSnap, payrollSnap, woSnap, lcDoc, empDoc, paysheetsSnap, psFoldersSnap, psFolderReqSnap, coSnap, corbSnap, contractsSnap, cwSnap, coMatSnap, matPartsSnap] = await Promise.all([
     db.collection('jobs').get(_opt),
     db.collection('payroll').get(_opt),
     db.collection('workorders').get(_opt),
@@ -2846,6 +2846,7 @@ async function loadAllData(source) {
     db.collection('jobcontracts').get(_opt),
     db.collection('cowriteups').get(_opt).catch(() => ({ docs: [] })),
     db.collection('comaterialbudgets').get(_opt).catch(() => ({ docs: [] })),
+    db.collection('materialparts').get(_opt).catch(() => ({ docs: [] })),
   ]);
   // Material budgets are stored as SIBLING docs in the same 'jobs' collection
   // (id = "<jobDocId>__MATERIAL", _kind:'material') so they inherit the job
@@ -2854,6 +2855,16 @@ async function loadAllData(source) {
   // the parent job, so nothing downstream (getSavedCSVFiles) ever sees a material doc.
   const _matByParent = {}, _stkByParent = {};
   jobsSnap.docs.forEach(d => { const x = d.data(); if (x && x._kind === 'material') _matByParent[x.parentId] = x; else if (x && x._kind === 'stocking') _stkByParent[x.parentId] = x; });
+  // Material budgets over 1 MB are stored in pieces (collection 'materialparts'); the
+  // __MATERIAL doc then has materialParts = N and an empty materialCsvText. Rejoin here.
+  const _partsByParent = {};
+  (matPartsSnap.docs || []).forEach(d => { const x = d.data(); if (x && x.parentId) (_partsByParent[x.parentId] = _partsByParent[x.parentId] || []).push(x); });
+  Object.values(_matByParent).forEach(mat => {
+    const n = mat.materialParts || 0;
+    if (!n || mat.materialCsvText) return;
+    const parts = (_partsByParent[mat.parentId] || []).filter(x => x.savedAt === mat.materialSavedAt).sort((a, b) => a.idx - b.idx);
+    if (parts.length === n && parts.every((x, i) => x.idx === i)) mat.materialCsvText = parts.map(x => x.text || '').join('');
+  });
   _cache.jobs = jobsSnap.docs
     .filter(d => { const k = (d.data() || {})._kind; return k !== 'material' && k !== 'stocking'; })
     .map(d => {
@@ -3604,6 +3615,7 @@ async function removeCSVFile(name) {
     for (const coll of ['paysheets', 'dailyinput']) {
       try { (await db.collection(coll).where('job', '==', name).get()).forEach(d => _addRef(d.ref)); } catch(_) {}
     }
+    try { (await db.collection('materialparts').where('parentId', '==', docId).get()).forEach(d => _addRef(d.ref)); } catch(_) {}
     relatedPaysheets.forEach(p   => { if (p.id) _addRef(db.collection('paysheets').doc(p.id)); });
     relatedDailyInputs.forEach(d => { if (d.id) _addRef(db.collection('dailyinput').doc(d.id)); });
     (_purLogDocs || []).filter(p => p.job === name).forEach(p => refs.push(db.collection('purchaseorders').doc(p.id)));
@@ -3664,6 +3676,12 @@ async function purgeOrphanedJobData() {
     } catch(_) { add(label, coll, coll === 'paysheets' ? _cache.paysheets : _cache.dailyInputs, 'job'); }
   }
   add('Purchase orders',      'purchaseorders',     _purLogDocs,              'job');
+  try {
+    const snap = await db.collection('materialparts').get();
+    const orphanParts = snap.docs.filter(d => { const j = (d.data() || {}).name; return j && !existing.has(j); });
+    orphanParts.forEach(d => refs.push(d.ref));
+    if (orphanParts.length) counts['Material budget pieces'] = orphanParts.length;
+  } catch(_) {}
   add('Material payroll',     'materialpayroll',    _mprEntries,              'job');
   // CO notifications (not cached) — fetch all, keep only orphans.
   try {
@@ -3898,6 +3916,7 @@ async function removeMaterialBudget(jobName) {
   const docId = jobName.replace(/[^\w-]/g, '_');
   try {
     await db.collection('jobs').doc(docId + '__MATERIAL').delete();
+    await _deleteMaterialParts(docId, null);
   } catch(e) { console.error('material delete:', e); alert(`Failed to remove material budget: ${e.message}`); }
   if (typeof closeMaterialModal === 'function') closeMaterialModal();
   if (activeMaterialName === jobName) { activeMaterialName = null; switchToBudgets(); }
@@ -6898,6 +6917,15 @@ function parseMaterialCSV(text) {
   return rows;
 }
 
+// Deletes a job's stored material-budget pieces, except those from the upload saved at keepSavedAt.
+async function _deleteMaterialParts(docId, keepSavedAt) {
+  try {
+    const snap = await db.collection('materialparts').where('parentId', '==', docId).get();
+    const refs = snap.docs.filter(d => !keepSavedAt || (d.data() || {}).savedAt !== keepSavedAt).map(d => d.ref);
+    if (refs.length) await _commitDeletes(refs);
+  } catch(e) { console.warn('material parts cleanup:', e); }
+}
+
 // Attaches/replaces a material budget on an EXISTING job (keyed by job name).
 // Additive: writes only material* fields via merge — labor csvText/rows are untouched.
 async function saveMaterialBudget(jobName, matRows, matText) {
@@ -6905,10 +6933,17 @@ async function saveMaterialBudget(jobName, matRows, matText) {
   if (!job) { alert(`Cannot add material: no job named "${jobName}" exists. Upload its labor budget first.`); return false; }
   // Firestore caps a document at 1,048,576 bytes. Material lives in its own doc, so
   // only the material text counts — but guard so an oversized file gives a clear message.
-  const byteSize = (typeof Blob !== 'undefined') ? new Blob([matText]).size : matText.length;
-  if (byteSize > 1000000) {
-    alert(`Material budget for "${jobName}" is too large to store (${byteSize.toLocaleString()} bytes; Firestore's limit is 1,048,576 per document). Split it into smaller files or reduce columns.`);
-    return false;
+  // Files over ~900 KB are split into pieces in 'materialparts' (each well under the limit).
+  const _bytes = t => (typeof Blob !== 'undefined') ? new Blob([t]).size : t.length * 3;
+  const byteSize = _bytes(matText);
+  const parts = [];
+  if (byteSize > 900000) {
+    for (let i = 0; i < matText.length;) {
+      let len = Math.min(800000, matText.length - i);
+      while (len > 1000 && _bytes(matText.slice(i, i + len)) > 900000) len = Math.floor(len * 0.8);
+      parts.push(matText.slice(i, i + len));
+      i += len;
+    }
   }
   const savedAt = new Date().toISOString();
   job.materialRows     = matRows;
@@ -6918,9 +6953,22 @@ async function saveMaterialBudget(jobName, matRows, matText) {
   const docId = jobName.replace(/[^\w-]/g, '_');
   try {
     // Sibling doc in the 'jobs' collection → inherits its write permission; labor doc stays labor-only.
-    await db.collection('jobs').doc(docId + '__MATERIAL').set(
-      { _kind: 'material', parentId: docId, name: jobName, materialCsvText: matText, materialCount: matRows.length, materialSavedAt: savedAt }
-    );
+    if (parts.length) {
+      // Pieces first, then the __MATERIAL doc that points at them, then old pieces are removed.
+      for (let i = 0; i < parts.length; i++) {
+        await db.collection('materialparts').doc(`${docId}__${savedAt.replace(/\D/g, '')}__p${i}`).set(
+          { parentId: docId, name: jobName, idx: i, text: parts[i], savedAt });
+      }
+      await db.collection('jobs').doc(docId + '__MATERIAL').set(
+        { _kind: 'material', parentId: docId, name: jobName, materialCsvText: '', materialParts: parts.length, materialCount: matRows.length, materialSavedAt: savedAt }
+      );
+      await _deleteMaterialParts(docId, savedAt);
+    } else {
+      await db.collection('jobs').doc(docId + '__MATERIAL').set(
+        { _kind: 'material', parentId: docId, name: jobName, materialCsvText: matText, materialCount: matRows.length, materialSavedAt: savedAt }
+      );
+      await _deleteMaterialParts(docId, null);
+    }
   } catch(e) {
     console.error('material write:', e);
     alert(`Failed to save material budget for "${jobName}": ${e.message}`);
