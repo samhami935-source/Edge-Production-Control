@@ -16141,9 +16141,7 @@ async function psRemoveCrewPayroll(docId, crew) {
   const existing = _cache.payroll || [];
   const toDelete = existing.filter(belongs);
   if (!toDelete.length) return 0;
-  const batch = db.batch();
-  toDelete.forEach(e => batch.delete(db.collection('payroll').doc(String(e.id))));
-  await batch.commit();
+  await _commitDeletes(toDelete.map(e => db.collection('payroll').doc(String(e.id))));   // ≤450 per batch
   _cache.payroll = existing.filter(e => !belongs(e));
   try { applyPayrollFilters(); } catch(_) {}
   return toDelete.length;
@@ -16158,9 +16156,7 @@ async function _psRemoveDocPayroll(docId) {
   const belongs  = (e) => e.sourceDocId === docId || String(e.id).startsWith(prefix);
   const toDelete = existing.filter(belongs);
   if (toDelete.length) {
-    const batch = db.batch();
-    toDelete.forEach(e => batch.delete(db.collection('payroll').doc(String(e.id))));
-    await batch.commit();
+    await _commitDeletes(toDelete.map(e => db.collection('payroll').doc(String(e.id))));   // ≤450 per batch
     _cache.payroll = existing.filter(e => !belongs(e));
     try { applyPayrollFilters(); } catch(_) {}
   }
@@ -16452,12 +16448,21 @@ async function psApproveSync(doc, targetCrews) {
     return 0;
   }
 
-  // ── Atomic batch write to Firestore ──
-  const batch = db.batch();
-  toDelete.forEach(e  => batch.delete(db.collection('payroll').doc(String(e.id))));
-  newEntries.forEach(e => batch.set(   db.collection('payroll').doc(String(e.id)), e));
-
-  await batch.commit(); // throws on failure — caller handles the error
+  // ── Write to Firestore in batches (Firestore allows max 500 writes per batch) ──
+  // A large pay sheet (many crews × rows, plus the old entries being replaced) can pass
+  // 500 writes, which made the whole sync fail after the approval itself was saved.
+  // New entries are written first (same deterministic IDs overwrite in place), then only
+  // old entries that are no longer produced are deleted — so a re-sync is always safe.
+  const newIds = new Set(newEntries.map(e => String(e.id)));
+  const ops = [
+    ...newEntries.map(e => b => b.set(db.collection('payroll').doc(String(e.id)), e)),
+    ...toDelete.filter(e => !newIds.has(String(e.id))).map(e => b => b.delete(db.collection('payroll').doc(String(e.id)))),
+  ];
+  for (let i = 0; i < ops.length; i += 400) {
+    const batch = db.batch();
+    ops.slice(i, i + 400).forEach(op => op(batch));
+    await batch.commit(); // throws on failure — caller handles the error
+  }
 
   // ── Update in-memory cache ──
   _cache.payroll = [...toKeep, ...newEntries];
